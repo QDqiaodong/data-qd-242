@@ -16,3 +16,22 @@ python3 demo.py
 ```
 
 切换预算会改变执行路径，输出都包含两条键 2 的匹配及两个未命中项。
+
+## 事件时间全外连接
+
+`window_full_join(events, *, distance, state_rows=64, spill=True, scratch=None)`
+同样是上下文管理器，返回按需拉取的结果迭代器。事件流是两侧交错的
+`("row", side, key, ts, text)`、`("watermark", side, ts)` 和
+`("end", side)`；输出为 `(left, right)`，其中行记录是
+`(该侧到达编号, key, ts, text)`，缺失侧为 `None`。
+
+非空且相等的键、时间差绝对值不超过 `distance` 的行按多对多输出全部配对；
+没有任何真实配对的行在对侧水位严格大于 `ts + distance`（或对侧结束）时输出
+一次缺失。空键到达即输出缺失。结算时水位承诺已排除尚未到达且可能配对的行，
+因此每个配对只在首个端点结算时输出一次，另一端只保留 `matched` 标记，不保存
+配对台账。
+
+`state_rows` 限制两侧合计驻留内存的待结算行数。`spill=False` 且新待结算行会
+超出预算时抛出 `BufferError`；`spill=True` 时把溢出状态写入 `scratch` 下的
+私有临时 SQLite 目录/文件，`scratch=None` 使用系统临时目录。结果逐条流式返回，
+提前退出或失败都会关闭迭代器并清理本次临时文件。
