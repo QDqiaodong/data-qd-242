@@ -1,9 +1,10 @@
 """Streaming joins with bounded build/state and disk overflow."""
 import os
+import shutil
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import NamedTuple, Optional
 
 
@@ -37,9 +38,393 @@ def _disk(db, left, buckets):
             yield key, left_data, None
 
 
+# ---------------------------------------------------------------------------
+# Cross-query scratch pool
+#
+# A ScratchPool hands out a fixed number of scratch slots on two
+# caller-provided disks ("primary" and "overflow") to queries interleaved
+# in this one process and thread.  The operators keep their existing
+# behaviour: a query asks the pool for a slot only at the moment it would
+# otherwise create its temporary SQLite database, and the slot's private
+# workspace then plays the role of the scratch directory.  The pool does
+# not track other processes, pre-existing files, or total filesystem
+# usage, and it offers no crash or restart recovery.
+
+
+class ScratchUnavailable(Exception):
+    """No slot in the request's allowed locations can take the query now."""
+
+
+class ScratchRevoked(Exception):
+    """The query's borrowed scratch slot was reclaimed by a priority query."""
+
+
+_PAGE_SIZE = 4096
+_LOCATIONS = ("primary", "overflow")
+_REQUEST_KINDS = ("regular", "trial", "priority")
+
+
+class _Revocation:
+    __slots__ = ("revoked",)
+
+    def __init__(self):
+        self.revoked = False
+
+
+def _revoking(db, revocation):
+    """Close the query's database and poison its pending result iterator."""
+
+    def revoke():
+        revocation.revoked = True
+        try:
+            db.close()
+        except sqlite3.Error:
+            pass
+
+    return revoke
+
+
+class _GuardedRows:
+    """Iterator wrapper raising ScratchRevoked once the slot is reclaimed.
+
+    Rows already delivered stay delivered.  After a reclaim every further
+    fetch raises ScratchRevoked without touching the upstream stream or
+    the (already closed) database again, instead of emitting more rows or
+    pretending the iteration finished.
+    """
+
+    def __init__(self, rows, revocation):
+        self._rows = rows
+        self._revocation = revocation
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._revocation.revoked:
+            raise ScratchRevoked(
+                "borrowed scratch slot was reclaimed by a priority query"
+            )
+        return next(self._rows)
+
+    def close(self):
+        close = getattr(self._rows, "close", None)
+        if close is None:
+            return
+        if not self._revocation.revoked:
+            close()
+            return
+        try:
+            close()
+        except sqlite3.Error:
+            # The pool already closed the database during the reclaim, so
+            # cursor-level cleanup inside the operator may legitimately
+            # fail; the slot itself is handled by the pool.
+            pass
+
+
+@contextmanager
+def _scratch_workspace(scratch, prefix):
+    """Yield ``(workspace_dir, grant)`` for a spilling operator.
+
+    A plain path (or None) keeps the historical self-cleaning temporary
+    directory.  A ScratchRequest leases a pool slot first; the pool owns
+    the workspace directory and removes it when the grant is released or
+    reclaimed.
+    """
+    if not isinstance(scratch, ScratchRequest):
+        with TemporaryDirectory(prefix=prefix, dir=scratch) as tmp:
+            yield tmp, None
+        return
+    grant = scratch._pool._acquire(scratch, prefix)
+    try:
+        yield grant.workspace, grant
+    finally:
+        grant._release()
+
+
+class ScratchRequest:
+    """Reusable allocation policy created by :meth:`ScratchPool.request`.
+
+    The request itself occupies no slot and may be shared by any number of
+    independent queries; pass it as the ``scratch=`` argument of
+    :func:`left_join` or :func:`window_full_join`.  A slot is leased only
+    if that call actually spills to disk.
+    """
+
+    __slots__ = ("_pool", "kind", "locations")
+
+    def __init__(self, pool, kind, locations):
+        self._pool = pool
+        self.kind = kind
+        self.locations = locations
+
+    def __repr__(self):
+        return (
+            f"ScratchRequest(kind={self.kind!r}, locations={self.locations!r})"
+        )
+
+
+class _Slot:
+    __slots__ = ("location", "index", "reserved", "state", "grant")
+
+    def __init__(self, location, index, reserved):
+        self.location = location
+        self.index = index
+        self.reserved = reserved
+        self.state = "free"  # "free" | "busy" | "broken"
+        self.grant = None
+
+
+class _Grant:
+    """One query's lease on one slot; created and owned by the pool."""
+
+    def __init__(self, pool, slot, kind, borrowed, workspace):
+        self._pool = pool
+        self._slot = slot
+        self.kind = kind
+        self.location = slot.location
+        self.borrowed = borrowed
+        self.workspace = workspace
+        self.max_pages = pool._pages_per_slot
+        self._revoke_callback = None
+        self._state = "active"  # "active" | "released" | "reclaimed"
+
+    def _arm(self, revoke_callback):
+        self._revoke_callback = revoke_callback
+
+    def _revoke(self):
+        callback, self._revoke_callback = self._revoke_callback, None
+        if callback is not None:
+            callback()
+
+    def _release(self):
+        # A reclaimed slot already belongs to the next query, so the late
+        # exit of the evicted query's context must not free it again.
+        if self._state != "active":
+            return
+        self._state = "released"
+        self._pool._release_grant(self)
+
+
+class ScratchPool:
+    """Fixed set of scratch disk slots shared by interleaved queries.
+
+    ``primary`` and ``overflow`` are two existing, distinct directories;
+    neither may contain the other.  The primary disk holds
+    ``primary_slots`` slots, the last ``priority_reserved`` of which are
+    reserved for priority queries; the overflow disk holds
+    ``overflow_slots`` regular slots.  Each managed database is limited to
+    ``pages_per_slot`` 4096-byte main-database pages, indexes and free
+    pages included.  Journals and other side files are not budgeted, and
+    the pool does not control overall filesystem usage.
+
+    The pool coordinates queries interleaved in this one process and
+    thread only.  It does not claim pre-existing files in the directories,
+    does not quota other processes, and must not be re-entered from
+    upstream stream callbacks.
+    """
+
+    def __init__(self, primary, overflow, *, primary_slots, overflow_slots,
+                 priority_reserved, pages_per_slot):
+        paths = {
+            "primary": self._check_location(primary, "primary"),
+            "overflow": self._check_location(overflow, "overflow"),
+        }
+        if paths["primary"] == paths["overflow"]:
+            raise ValueError(
+                "primary and overflow must be different directories"
+            )
+        try:
+            common = os.path.commonpath(list(paths.values()))
+        except ValueError:
+            common = None
+        if common is not None and common in paths.values():
+            raise ValueError(
+                "primary and overflow must not contain one another"
+            )
+
+        _bounded_int(primary_slots, 0, 64, "primary_slots")
+        _bounded_int(overflow_slots, 0, 64, "overflow_slots")
+        _bounded_int(priority_reserved, 0, primary_slots, "priority_reserved")
+        _bounded_int(pages_per_slot, 8, 65536, "pages_per_slot")
+
+        self._paths = paths
+        self._pages_per_slot = pages_per_slot
+        normal = primary_slots - priority_reserved
+        self._slots = {
+            "primary": [
+                _Slot("primary", index, reserved=index >= normal)
+                for index in range(primary_slots)
+            ],
+            "overflow": [
+                _Slot("overflow", index, reserved=False)
+                for index in range(overflow_slots)
+            ],
+        }
+
+    @staticmethod
+    def _check_location(path, label):
+        try:
+            raw = os.fspath(path)
+        except TypeError as exc:
+            raise ValueError(
+                f"{label} must be a path-like existing directory"
+            ) from exc
+        text = os.fsdecode(raw) if isinstance(raw, bytes) else raw
+        if not os.path.isdir(text):
+            raise ValueError(
+                f"{label} is not an existing directory: {text!r}"
+            )
+        return os.path.realpath(text)
+
+    def request(self, kind, *, locations=_LOCATIONS):
+        """Return a reusable allocation policy for the ``scratch=`` argument.
+
+        ``kind`` is "regular", "trial", or "priority"; ``locations`` is a
+        non-empty sequence without duplicates drawn from "primary" and
+        "overflow", in decreasing order of preference.
+        """
+        if kind not in _REQUEST_KINDS:
+            raise ValueError(f"kind must be one of {_REQUEST_KINDS}")
+        if isinstance(locations, (str, bytes)):
+            raise ValueError(
+                "locations must be a sequence of location names"
+            )
+        try:
+            locations = tuple(locations)
+        except TypeError as exc:
+            raise ValueError(
+                "locations must be a sequence of location names"
+            ) from exc
+        if not locations:
+            raise ValueError("locations must not be empty")
+        for location in locations:
+            if location not in _LOCATIONS:
+                raise ValueError(f"unknown scratch location: {location!r}")
+        if len(set(locations)) != len(locations):
+            raise ValueError("locations must not contain duplicates")
+        return ScratchRequest(self, kind, locations)
+
+    def occupancy(self):
+        """Snapshot of slot usage per location, for deployers and tests."""
+        report = {}
+        for location, slots in self._slots.items():
+            report[location] = {
+                "slots": len(slots),
+                "reserved": sum(1 for slot in slots if slot.reserved),
+                "free": sum(1 for slot in slots if slot.state == "free"),
+                "busy": sum(1 for slot in slots if slot.state == "busy"),
+                "borrowed": sum(
+                    1
+                    for slot in slots
+                    if slot.state == "busy"
+                    and slot.grant is not None
+                    and slot.grant.borrowed
+                ),
+                "broken": sum(1 for slot in slots if slot.state == "broken"),
+            }
+        return report
+
+    def _acquire(self, request, prefix):
+        slot, borrowed = self._select(request)
+        if slot is None:
+            raise ScratchUnavailable(
+                f"no {request.kind!r} scratch slot available in "
+                f"{list(request.locations)}"
+            )
+        workspace = mkdtemp(prefix=prefix, dir=self._paths[slot.location])
+        grant = _Grant(self, slot, request.kind, borrowed, workspace)
+        slot.state = "busy"
+        slot.grant = grant
+        return grant
+
+    def _select(self, request):
+        """Return a free ``(slot, borrowed)`` pair or ``(None, False)``.
+
+        Evicts at most one borrower, and only when a priority request has
+        no other way in.
+        """
+        if request.kind == "priority":
+            # A free slot on any allowed location is always taken before
+            # anyone is evicted; on the primary disk reserved slots are
+            # directly usable as well.
+            slot = self._first_free(request.locations, allow_reserved=True)
+            if slot is not None:
+                return slot, False
+            if "primary" in request.locations:
+                return self._reclaim(), False
+            return None, False
+
+        slot = self._first_free(request.locations, allow_reserved=False)
+        if slot is not None:
+            return slot, False
+        if request.kind == "trial" and "primary" in request.locations:
+            # No regular slot is free on any allowed location, so the
+            # trial may borrow an empty reserved slot on the primary disk.
+            slot = self._first_free(("primary",), allow_reserved=True)
+            if slot is not None:
+                return slot, True
+        return None, False
+
+    def _first_free(self, locations, allow_reserved):
+        for location in locations:
+            for slot in self._slots[location]:
+                if slot.state != "free":
+                    continue
+                if slot.reserved and not allow_reserved:
+                    continue
+                return slot
+        return None
+
+    def _reclaim(self):
+        """Evict one borrower on the primary disk and return its slot.
+
+        The victim's database is closed and its private workspace removed
+        before the slot changes hands.  Returns None when no borrowed slot
+        exists; a slot whose workspace cannot be removed cleanly is broken
+        and stays out of service.
+        """
+        for slot in self._slots["primary"]:
+            grant = slot.grant
+            if slot.state != "busy" or grant is None or not grant.borrowed:
+                continue
+            grant._revoke()
+            try:
+                shutil.rmtree(grant.workspace)
+            except OSError:
+                slot.state = "broken"
+            else:
+                slot.state = "free"
+            slot.grant = None
+            grant._state = "reclaimed"
+            return slot if slot.state == "free" else None
+        return None
+
+    def _release_grant(self, grant):
+        slot = grant._slot
+        try:
+            shutil.rmtree(grant.workspace)
+        except OSError:
+            # A slot whose private workspace was not cleaned up completely
+            # is never handed out again.
+            if slot.grant is grant:
+                slot.state = "broken"
+                slot.grant = None
+            return
+        if slot.grant is grant:
+            slot.state = "free"
+            slot.grant = None
+
+
 @contextmanager
 def left_join(left, right, *, build_rows=64, partitions=8, scratch=None):
-    """Yield join rows in left order and, for duplicates, right order."""
+    """Yield join rows in left order and, for duplicates, right order.
+
+    ``scratch`` is a directory path, None, or a ScratchRequest from
+    :meth:`ScratchPool.request`; it is only consulted when the build side
+    spills to disk.
+    """
     if type(build_rows) is not int or build_rows < 1:
         raise ValueError("build_rows must be positive")
     if type(partitions) is not int or not 1 <= partitions <= 65536:
@@ -59,8 +444,14 @@ def left_join(left, right, *, build_rows=64, partitions=8, scratch=None):
             yield rows
         return
 
-    with TemporaryDirectory(prefix="join-", dir=scratch) as tmp:
+    with _scratch_workspace(scratch, "join-") as (tmp, grant):
         with closing(sqlite3.connect(Path(tmp) / "build.sqlite")) as db:
+            if grant is not None:
+                # The slot budget covers every main-database page, indexes
+                # and freelist included; hitting it fails this query with
+                # a sqlite3.Error instead of growing past the slot.
+                db.execute(f"PRAGMA page_size={_PAGE_SIZE}")
+                db.execute(f"PRAGMA max_page_count={grant.max_pages}")
             db.execute("CREATE TABLE build(seq INTEGER PRIMARY KEY, bucket INTEGER, key INTEGER, value TEXT)")
             db.execute("CREATE INDEX lookup ON build(bucket, key, seq)")
 
@@ -76,7 +467,12 @@ def left_join(left, right, *, build_rows=64, partitions=8, scratch=None):
             with db:
                 db.executemany("INSERT INTO build(bucket,key,value) VALUES (?,?,?)", entries())
             table.clear()
-            with closing(_disk(db, _checked(left), partitions)) as rows:
+            rows = _disk(db, _checked(left), partitions)
+            if grant is not None:
+                revocation = _Revocation()
+                grant._arm(_revoking(db, revocation))
+                rows = _GuardedRows(rows, revocation)
+            with closing(rows):
                 yield rows
 
 
@@ -174,6 +570,8 @@ class _WindowJoinEngine:
 
         self.disk = None
         self.temporary_directory = None
+        self.grant = None
+        self.revocation = _Revocation()
 
     @staticmethod
     def _create_schema(conn, table):
@@ -209,6 +607,19 @@ class _WindowJoinEngine:
             try:
                 self.temporary_directory.cleanup()
             except OSError:
+                pass
+
+        if self.grant is not None:
+            self.grant._release()
+            self.grant = None
+
+    def _revoke_spill(self):
+        """Pool callback: the borrowed spill slot is being reclaimed."""
+        self.revocation.revoked = True
+        if self.disk is not None:
+            try:
+                self.disk.close()
+            except sqlite3.Error:
                 pass
 
     def commit(self):
@@ -265,13 +676,30 @@ class _WindowJoinEngine:
             raise BufferError("window join state_rows buffer is full")
 
         if self.disk is None:
-            self.temporary_directory = TemporaryDirectory(
-                prefix="window-full-", dir=self.scratch
-            )
-            path = Path(self.temporary_directory.name) / "spill.sqlite3"
-            self.disk = sqlite3.connect(
-                str(path), check_same_thread=False
-            )
+            if isinstance(self.scratch, ScratchRequest):
+                self.grant = self.scratch._pool._acquire(
+                    self.scratch, "window-full-"
+                )
+                path = Path(self.grant.workspace) / "spill.sqlite3"
+                self.disk = sqlite3.connect(
+                    str(path), check_same_thread=False
+                )
+                # The slot budget covers every main-database page, indexes
+                # and freelist included; hitting it fails this query with
+                # a sqlite3.Error.
+                self.disk.execute(f"PRAGMA page_size={_PAGE_SIZE}")
+                self.disk.execute(
+                    f"PRAGMA max_page_count={self.grant.max_pages}"
+                )
+                self.grant._arm(self._revoke_spill)
+            else:
+                self.temporary_directory = TemporaryDirectory(
+                    prefix="window-full-", dir=self.scratch
+                )
+                path = Path(self.temporary_directory.name) / "spill.sqlite3"
+                self.disk = sqlite3.connect(
+                    str(path), check_same_thread=False
+                )
             # Temporary spill data needs no crash durability.
             self.disk.execute("PRAGMA synchronous=OFF")
             self._create_schema(self.disk, "pending")
@@ -346,7 +774,12 @@ class _WindowJoinEngine:
                     )
                 yield candidate
         finally:
-            cursor.close()
+            try:
+                cursor.close()
+            except sqlite3.Error:
+                # A reclaimed scratch pool slot closes the spill connection
+                # before this abandoned generator is finalized.
+                pass
 
     @staticmethod
     def _record(row):
@@ -439,24 +872,33 @@ def _window_result_stream(engine):
 
 
 def window_full_join(events, *, distance, state_rows=64, spill=True, scratch=None):
-    """Context manager returning a lazy event-time full outer join iterator."""
+    """Context manager returning a lazy event-time full outer join iterator.
+
+    ``scratch`` is a directory path, None, or a ScratchRequest from
+    :meth:`ScratchPool.request`; it is only consulted when the pending
+    state actually spills to disk.
+    """
     _bounded_int(distance, 0, 1_000_000, "distance")
     if type(state_rows) is not int or state_rows <= 0:
         raise ValueError("state_rows must be a positive integer")
     if type(spill) is not bool:
         raise ValueError("spill must be a boolean")
     scratch_dir = None
+    scratch_request = None
     if scratch is not None:
-        try:
-            scratch_path = os.fspath(scratch)
-        except TypeError as exc:
-            raise ValueError("scratch must be a path-like directory or None") from exc
-        # TemporaryDirectory mixes a str prefix with a bytes directory badly.
-        scratch_dir = (
-            os.fsdecode(scratch_path)
-            if isinstance(scratch_path, bytes)
-            else scratch_path
-        )
+        if isinstance(scratch, ScratchRequest):
+            scratch_request = scratch
+        else:
+            try:
+                scratch_path = os.fspath(scratch)
+            except TypeError as exc:
+                raise ValueError("scratch must be a path-like directory or None") from exc
+            # TemporaryDirectory mixes a str prefix with a bytes directory badly.
+            scratch_dir = (
+                os.fsdecode(scratch_path)
+                if isinstance(scratch_path, bytes)
+                else scratch_path
+            )
 
     try:
         source = iter(events)
@@ -466,9 +908,12 @@ def window_full_join(events, *, distance, state_rows=64, spill=True, scratch=Non
     @contextmanager
     def manager():
         engine = _WindowJoinEngine(
-            source, distance, state_rows, spill, scratch_dir
+            source, distance, state_rows, spill,
+            scratch_request if scratch_request is not None else scratch_dir,
         )
         results = _window_result_stream(engine)
+        if scratch_request is not None:
+            results = _GuardedRows(results, engine.revocation)
         try:
             yield results
         finally:
