@@ -83,3 +83,66 @@ with left_join(left_rows, right_rows, build_rows=1000, scratch=trial) as rows:
     for row in rows:
         ...  # 若应急任务收回了借用槽，此处会抛出 ScratchRevoked
 ```
+
+## 分块行制品 rowpack
+
+`rowpack.py` 用标准库把一次性、按键有序的 `(key, text)` 行流固化为可独立读取的
+分块制品，适合小范围消费者只下载所需块的场景。键是有符号 64 位整数或 `None`
+（布尔不算整数），`None` 键排在数字键之前，数字键非降序；文本是至多 1024 字节的
+UTF-8。重复键不合并，顺序与内容原样保留。
+
+### 生产：`write_pack(rows, sink, *, payload_limit=65536) -> bytes`
+
+只读一遍 `rows`，写入调用方提供的空二进制流 `sink`（不接管关闭），返回独立保存的
+UTF-8 JSON 目录字节。生成端只缓存当前块，不攒整批输入；超限、乱序或无效行抛
+`ValueError`，上游异常原样传播，失败时不会返回可交付目录。上限：200,000 行、
+4096 块；`payload_limit` 为 2048–65536。
+
+文件由连续非空块组成，每块是 40 字节头（魔数 `RPK1`、4 字节大端块体长度、32 字节
+块体 SHA-256）加块体。块体是完整行编码的拼接：1 字节键标记（`0` 为 `None`，
+`1` 加 8 字节大端有符号键）、2 字节大端文本长度、UTF-8 文本字节。仅当放下下一整行
+会超出 `payload_limit` 时才另起一块，重复键可以横跨块。目录按文件顺序描述每个块的
+`offset / payload_bytes / rows / nulls / min_key / max_key / sha256`，整体不超过
+1 MiB；空输入对应空文件与空数组。
+
+### 读取：`read_rows(source, catalog, *, low=None, high=None, include_null=False, catalog_sha256=None, read_budget, retain_bytes)`
+
+返回可 `close()` 的单次迭代器，输出仍是普通的一次性 `(key, text)` 行流，保持文件
+次序与重复项；不接管来源流的关闭。`low/high` 为含端点的数字区间，`None` 表示该端
+无界，空键只由 `include_null` 控制；整型参数与数字边界不接受布尔值，两端反序抛
+`ValueError`，格式或内容不符抛 `PackIntegrityError`。
+
+- **可信目录**：给出与目录原始字节吻合的 `catalog_sha256` 后，才允许按目录的范围
+  字段跳过与请求不相交的块（连块头都不读）；摘要不符直接拒绝，不自动降级。
+- **无可信证据**：所有走到的块都要读并核实，范围条件只在解码后过滤，损坏不能被
+  过滤掩盖。两种情况下，实际读取的块都要核实块头、哈希、行编码、键次序以及目录
+  描述的行数和键范围。
+- **整文件证据**：通过 `seek/tell`（不计入读取预算）做长度检查，截断或尾随字节
+  即使尾块不需要读也会被拒绝，空文件情形同样校验。
+- **读取预算** `read_budget`（0–2³⁰）：计入源上实际读取的全部字节，含块头和重读；
+  定位和目录字节不计。耗尽即抛 `ReadBudgetExceeded`，不会变成正常结束，也不会先读
+  再报错。
+- **驻留预算** `retain_bytes`（0–65536）：按原行编码大小限制为以后交付而保留的行；
+  目录、偏移信息和当前一条正在解析/返回的行不计。命中行放不下时，可从已核实、不变
+  的来源重新取数，重读同样计费。保证上限：每个须核实的块付一遍头和块体；仅命中行
+  编码合计超驻留额度的块，再多付一遍块体（不付头）。一个块在交付首条行之前完成
+  全部核实并确认能交付其余命中行，否则该块一行不出。
+
+```python
+import hashlib
+import io
+from rowpack import read_rows, write_pack
+
+sink = io.BytesIO()
+catalog = write_pack(iter(rows), sink, payload_limit=2048)
+trusted = hashlib.sha256(catalog).hexdigest()  # 经独立可信渠道留存
+
+with read_rows(io.BytesIO(sink.getvalue()), catalog, low=10, high=20,
+               catalog_sha256=trusted,
+               read_budget=65536, retain_bytes=1024) as chosen:
+    for key, text in chosen:
+        ...
+```
+
+读取迭代器本身就是 `(key, text)` 一次性流，可以直接作为 `hashjoin.left_join` 的
+右输入，无需修改任何现有算子。
