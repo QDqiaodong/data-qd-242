@@ -146,3 +146,43 @@ with read_rows(io.BytesIO(sink.getvalue()), catalog, low=10, high=20,
 
 读取迭代器本身就是 `(key, text)` 一次性流，可以直接作为 `hashjoin.left_join` 的
 右输入，无需修改任何现有算子。
+
+## 分片分值的全局精确排名与明细展开
+
+`ranked_query.py` 的 `ranked_enrich(shards, details, *, k, scan_limit, point_limit)`
+是上下文管理器，进入时返回 `(winners, rows)`。`shards` 是至多 16 个
+`(size, cursor, point)`：每片 `size` 条 `(key, score)` 记录按分值降序从一次性
+游标拉出（片内键不重复，分数 1 至 10⁶，键是有符号 64 位整数），各片合计不超过
+200,000 条；`point` 可填 `None`，否则对已从游标发现的键查该片同一快照上的分值
+（不推进游标，同片同键至多查一次）。总分是同键在所有分片上的分值之和，缺席计零。
+
+`winners` 是已证明精确的 `(key, total_score)` 元组序列：按总分降序、同分按键升序，
+最多 `k` 个（1–32），只含正分键。交付前必须满足：每个入选键的总分完全确定；所有
+分片当前分值上界之和（任何未出现键可能达到的总分上限）严格小于第 k 名总分；没有
+任何部分已知的键仍可能追平或超过第 k 名。不足 k 个时必须已读完全部游标，确保没有
+其他正分键。顺序额度按实际拉取计费、点查额度按 `point` 调用计费，两者在所有分片间
+共享、互不抵扣；额度买不到这份证明时进入失败、抛 `ScoreBudgetExceeded`，明细服务
+不会收到猜测名单。全部游标能在顺序额度内读完时必定可以完成，不依赖点查。
+
+`rows` 是一次性迭代器，按名单次序惰性请求 `details(key)`（消费走到该键才请求，
+同键一次，不预取下一键），交付 `(key, total_score, text)`；某键没有明细时交付一条
+`(key, total_score, None)`，与 `left_join` 的重复命中/未命中语义一致，但不会把
+候选明细预先读成右表。明细失败原样传播，已交付的行不追回。退出上下文会结束结果
+迭代器并关闭当前明细迭代器（如果它有 `close`），提前退出不再访问服务；分值游标
+始终归调用方，查询不会关闭它们。
+
+```python
+from ranked_query import ScoreBudgetExceeded, ranked_enrich
+
+shards = [(len(a), iter(a), None), (len(b), iter(b), point_b)]
+try:
+    with ranked_enrich(shards, details, k=1, scan_limit=4, point_limit=1) as (winners, rows):
+        # winners 已确定；details 在消费 rows 走到某键时才被调用
+        for key, total, text in rows:
+            ...
+except ScoreBudgetExceeded:
+    ...  # 额度不足：没有任何名单被交付，details 一次也没被调用
+```
+
+运行 `python3 demo_ranked.py` 查看：四次顺序读取如何证明键 1 是全局第一，以及
+额度不够时调用方看到的 `ScoreBudgetExceeded`。
