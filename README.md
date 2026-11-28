@@ -186,3 +186,52 @@ except ScoreBudgetExceeded:
 
 运行 `python3 demo_ranked.py` 查看：四次顺序读取如何证明键 1 是全局第一，以及
 额度不够时调用方看到的 `ScoreBudgetExceeded`。
+
+## 有额度的分组聚合交换 group_exchange
+
+`group_exchange.py` 的
+`grouped_distinct(groups, fetch, *, value_limit, summary_limit, samples=None, deliver_samples=None)`
+在一次交换里完成跨来源的按键精确去重计数，返回 `{key: distinct_count}`：同一文本
+跨来源只计一次，按字符串原值比较不做规范化，`None` 键单独成组（布尔不是整数键）。
+空任务返回 `{}`。
+
+每个 `(source, key, rows, distinct, summary_cost)` 组只请求一次，两种报文都是
+`(key, text)` 行序列：`mode="raw"` 取全部原始行、保持源序，占 `rows` 个文本位、
+不占摘要额度；`mode="distinct"` 每种文本取一行、顺序不限，占 `distinct` 个文本位
+并花费 `summary_cost`（1–32）摘要单位。两项额度（0–4096 文本位、0–2048 摘要单位，
+不接受布尔）按整次交换累计、互不抵扣。
+
+整次交换在发请求前先规划：抽样单 `{(source, key): [从 1 起算严格递增的行号, ...]}`
+（每组 1–8 个、不超出 `rows`）命中的组只能取原始报文，因为只有原始组保留位置关系；
+其余组默认走去重报文，必要时用 0-1 背包选组切到原始报文以腾出摘要额度。只要存在
+满足两项额度和抽样单的完整交换就必定完成，不追求最优利用；不存在时在**零请求、
+零交付**下抛 `ExchangeBudgetExceeded`。不会为估算代价额外取组，也不会多请求后
+只用一种报文。
+
+全部报文取得并通过校验（行数、组键、不同文本数、文本为至多 1024 UTF-8 字节的
+字符串；不符抛 `ValueError`，不交叉请求另一种报文核实）后，有抽样单时恰好调用
+一次 `deliver_samples`，传入 `{(source, key): [(行号, text), ...]}`：严格只交
+抽中位置，两个位置文本相同也分别交付，不泄露单外位置。`fetch` 失败原样传播，
+不交付样本、不返回部分计数、不再请求后面的组；`deliver_samples` 自身抛异常也
+原样传播、不重试。
+
+```python
+from group_exchange import ExchangeBudgetExceeded, grouped_distinct
+
+try:
+    counts = grouped_distinct(
+        groups, fetch,
+        value_limit=14, summary_limit=3,
+        samples={("B", 7): [1, 2, 3]},
+        deliver_samples=lambda payload: audit.write(payload),
+    )
+except ExchangeBudgetExceeded as exc:
+    # 额度不足：没有任何取组请求，也没有样本交付，调用方看到的是
+    # ExchangeBudgetExceeded（消息说明是文本位还是摘要额度无法满足）
+    ...
+```
+
+运行 `python3 demo_group_exchange.py` 可看到本次实际请求记录与报文模式、按报文
+实算的文本位/摘要计费、抽检端收到的 `(行号, text)`，以及 13/2 额度下调用方看到的
+`ExchangeBudgetExceeded` 和空请求记录。演示与测试的来源数据都用现有
+`rowpack.write_pack` 生成，取组回调通过 `rowpack.read_rows` 流式消费真实行。
